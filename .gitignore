@@ -1,0 +1,19 @@
+# Private Playwright browser session (DO NOT COMMIT)
+pw_session/
+
+# Python caches & virtual environments
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Local logs, recordings, and temp test files
+*.log
+*.mp4
+*.mkv
+*.ts
+recordings/
+.DS_Store
+Thumbs.db
+blurams_session/
+*.exe
