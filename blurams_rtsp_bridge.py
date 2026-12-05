@@ -14,14 +14,38 @@ MEDIAMTX_RTSP_PUSH = "rtsp://127.0.0.1:8554/a22c"
 TARGET_FPS = 15
 STALL_TIMEOUT_SEC = 30  # Reload page if no chunks arrive for this long
 
+# Runs in every frame (including h5player iframe) before page scripts load.
+# Masks webdriver and taps Web Audio API output in case Blurams decodes audio via WASM/AudioContext.
+INIT_HOOK_JS = """
+(() => {
+    Object.defineProperty(navigator, 'webdriver', {
+        get: () => undefined
+    });
+
+    try {
+        const origConnect = AudioNode.prototype.connect;
+        AudioNode.prototype.connect = function(dest, ...args) {
+            try {
+                if (this.context && dest === this.context.destination) {
+                    if (!this.context.__bridgeDest) {
+                        this.context.__bridgeDest = this.context.createMediaStreamDestination();
+                        window.__bridgeAudioStream = this.context.__bridgeDest.stream;
+                    }
+                    origConnect.call(this, this.context.__bridgeDest);
+                }
+            } catch (e) {}
+            return origConnect.call(this, dest, ...args);
+        };
+    } catch (e) {}
+})();
+"""
+
 AUTO_CLICK_JS = """
 (cameraName) => {
-    // Do not click while still on the login screen
     if (window.location.href.toLowerCase().includes('/login')) {
         return 'on_login_page';
     }
 
-    // If the h5player iframe is already mounted, wait for video to load
     const playerFrame = document.querySelector('iframe[src*="h5player"], iframe[src*="player"]');
     if (playerFrame) {
         return 'player_loading';
@@ -33,7 +57,6 @@ AUTO_CLICK_JS = """
         return r.width > 20 && r.height > 20;
     }
 
-    // 1. Try matching by camera name if provided (e.g., "A22C" or custom name)
     if (cameraName) {
         const needle = cameraName.toLowerCase();
         const nodes = Array.from(document.querySelectorAll('div, span, p, h1, h2, h3, h4, button, a'));
@@ -49,7 +72,6 @@ AUTO_CLICK_JS = """
         }
     }
 
-    // 2. Fallback: click a visible play button or camera card thumbnail
     const selectors = [
         '[class*="play-btn"]',
         '[class*="playIcon"]',
@@ -67,7 +89,6 @@ AUTO_CLICK_JS = """
         }
     }
 
-    // 3. Last resort: click the largest visible thumbnail image on the dashboard
     const imgs = Array.from(document.querySelectorAll('img')).filter(el => {
         const r = el.getBoundingClientRect();
         return r.width >= 160 && r.height >= 90;
@@ -87,7 +108,7 @@ AUTO_CLICK_JS = """
 """
 
 CAPTURE_JS = """
-() => {
+(wantAudio) => {
     if (window.__rtspBridgeRunning) return 'already_running';
 
     function findMedia(root, found = []) {
@@ -116,24 +137,72 @@ CAPTURE_JS = """
         return 'error: window.sendVideoChunk is not exposed in this frame';
     }
 
-    let stream;
+    // Unmute media elements and try clicking a mute toggle inside the player frame
+    if (wantAudio) {
+        for (const m of document.querySelectorAll('video, audio')) {
+            try {
+                m.muted = false;
+                m.volume = 1.0;
+            } catch (e) {}
+        }
+        const muteBtn = document.querySelector(
+            '[class*="mute" i], [class*="sound-off" i], [class*="audio-off" i], [title*="unmute" i], [aria-label*="unmute" i]'
+        );
+        if (muteBtn && !window.__triedUnmuteClick) {
+            window.__triedUnmuteClick = true;
+            try { muteBtn.click(); } catch (e) {}
+        }
+    }
+
+    let rawStream;
     try {
-        stream = target.captureStream ? target.captureStream(15) : target.mozCaptureStream(15);
+        rawStream = target.captureStream ? target.captureStream(15) : target.mozCaptureStream(15);
     } catch (e) {
         return 'error: captureStream failed - ' + e.message;
     }
 
-    if (!stream.getVideoTracks().length) {
+    const videoTracks = rawStream.getVideoTracks();
+    if (!videoTracks.length) {
         return 'error: captureStream returned 0 video tracks';
     }
 
-    const mime = MediaRecorder.isTypeSupported('video/webm;codecs=vp8')
-        ? 'video/webm;codecs=vp8'
-        : 'video/webm';
+    let audioTracks = [];
+    if (wantAudio) {
+        audioTracks = rawStream.getAudioTracks();
 
-    const recorder = new MediaRecorder(stream, {
+        // Fallback 1: Web Audio API AudioContext tap
+        if (!audioTracks.length && window.__bridgeAudioStream) {
+            audioTracks = window.__bridgeAudioStream.getAudioTracks();
+        }
+
+        // Fallback 2: Separate <audio> or <video> element in the same frame
+        if (!audioTracks.length) {
+            for (const el of document.querySelectorAll('audio, video')) {
+                if (el === target) continue;
+                try {
+                    const s = el.captureStream ? el.captureStream() : null;
+                    if (s && s.getAudioTracks().length) {
+                        audioTracks = s.getAudioTracks();
+                        break;
+                    }
+                } catch (e) {}
+            }
+        }
+    }
+
+    const combinedStream = new MediaStream([...videoTracks, ...audioTracks]);
+
+    let mime = 'video/webm';
+    if (wantAudio && audioTracks.length && MediaRecorder.isTypeSupported('video/webm;codecs=vp8,opus')) {
+        mime = 'video/webm;codecs=vp8,opus';
+    } else if (MediaRecorder.isTypeSupported('video/webm;codecs=vp8')) {
+        mime = 'video/webm;codecs=vp8';
+    }
+
+    const recorder = new MediaRecorder(combinedStream, {
         mimeType: mime,
-        videoBitsPerSecond: 1500000
+        videoBitsPerSecond: 1500000,
+        ...(wantAudio && audioTracks.length ? { audioBitsPerSecond: 64000 } : {})
     });
 
     recorder.onerror = (err) => {
@@ -156,7 +225,12 @@ CAPTURE_JS = """
     recorder.start(250);
     window.__rtspBridgeRunning = true;
     const rect = target.getBoundingClientRect();
-    return 'started:' + target.tagName.toLowerCase() + ':' + mime + ':' + Math.round(rect.width) + 'x' + Math.round(rect.height);
+    return (
+        'started:' + target.tagName.toLowerCase() +
+        ':' + mime +
+        ':' + Math.round(rect.width) + 'x' + Math.round(rect.height) +
+        ':audio_tracks=' + audioTracks.length
+    );
 }
 """
 
@@ -174,15 +248,22 @@ def has_qsv_encoder() -> bool:
         return False
 
 
-def start_ffmpeg_stdin(use_qsv: bool, enable_audio: bool) -> subprocess.Popen:
-    """Read WebM chunks from stdin and push H.264 RTSP to MediaMTX."""
+def start_ffmpeg_stdin(use_qsv: bool, enable_audio: bool, use_opus: bool) -> subprocess.Popen:
+    """Read WebM chunks from stdin and push H.264 (+ optional audio) RTSP to MediaMTX."""
     cmd = [
         "ffmpeg",
         "-loglevel", "warning",
         "-fflags", "nobuffer",
         "-flags", "low_delay",
-        "-i", "pipe:0",
     ]
+
+    if enable_audio:
+        cmd += ["-analyzeduration", "2000000", "-probesize", "1000000"]
+
+    cmd += ["-i", "pipe:0", "-map", "0:v:0"]
+
+    if enable_audio:
+        cmd += ["-map", "0:a?"]
 
     if use_qsv:
         cmd += [
@@ -212,7 +293,10 @@ def start_ffmpeg_stdin(use_qsv: bool, enable_audio: bool) -> subprocess.Popen:
         enc_label = "FFMPEG-CPU"
 
     if enable_audio:
-        cmd += ["-c:a", "aac", "-b:a", "64k", "-ar", "44100"]
+        if use_opus:
+            cmd += ["-c:a", "copy"]
+        else:
+            cmd += ["-c:a", "aac", "-b:a", "64k", "-ar", "44100", "-ac", "1"]
     else:
         cmd += ["-an"]
 
@@ -241,11 +325,12 @@ def stop_ffmpeg(proc: subprocess.Popen | None):
             pass
 
 
-def run_bridge(headless: bool, enable_audio: bool, force_cpu: bool, camera_name: str):
+def run_bridge(headless: bool, enable_audio: bool, use_opus: bool, force_cpu: bool, camera_name: str):
     use_qsv = (not force_cpu) and has_qsv_encoder()
+    audio_mode = f"ON ({'Opus' if use_opus else 'AAC'})" if enable_audio else "OFF"
     print(
         f"[INIT] Encoder: {'Intel Quick Sync (h264_qsv)' if use_qsv else 'Software (libx264)'} "
-        f"| Audio: {'ON' if enable_audio else 'OFF'} "
+        f"| Audio: {audio_mode} "
         f"| Headless: {headless} "
         f"| Auto-Click Target: '{camera_name or 'First Camera'}'"
     )
@@ -268,11 +353,7 @@ def run_bridge(headless: bool, enable_audio: bool, force_cpu: bool, camera_name:
             viewport={"width": 1280, "height": 800},
         )
 
-        context.add_init_script("""
-            Object.defineProperty(navigator, 'webdriver', {
-                get: () => undefined
-            });
-        """)
+        context.add_init_script(INIT_HOOK_JS)
 
         def send_video_chunk(b64_data: str):
             nonlocal ffmpeg_proc, chunk_count, total_kb, last_chunk_time, needs_restart
@@ -285,12 +366,12 @@ def run_bridge(headless: bool, enable_audio: bool, force_cpu: bool, camera_name:
             last_chunk_time = time.time()
 
             if chunk_count == 1:
-                print(f"[STREAM] First video chunk received ({len(raw)} bytes)!")
+                print(f"[STREAM] First media chunk received ({len(raw)} bytes)!")
             elif chunk_count % 40 == 0:
                 print(f"[STATS] {chunk_count} chunks pushed ({total_kb / 1024.0:.1f} MB total)")
 
             if ffmpeg_proc is None:
-                ffmpeg_proc = start_ffmpeg_stdin(use_qsv, enable_audio)
+                ffmpeg_proc = start_ffmpeg_stdin(use_qsv, enable_audio, use_opus)
 
             if ffmpeg_proc.poll() is None and ffmpeg_proc.stdin:
                 try:
@@ -327,7 +408,6 @@ def run_bridge(headless: bool, enable_audio: bool, force_cpu: bool, camera_name:
                 if not context.pages:
                     break
 
-                # Watchdog: recover if FFmpeg crashed or chunks stalled
                 if started and (needs_restart or (last_chunk_time > 0 and time.time() - last_chunk_time > STALL_TIMEOUT_SEC)):
                     reason = "FFmpeg dropped" if needs_restart else f"no chunks for {STALL_TIMEOUT_SEC}s"
                     print(f"[WATCHDOG] Recovery triggered ({reason}). Resetting FFmpeg and reloading page...")
@@ -345,7 +425,6 @@ def run_bridge(headless: bool, enable_audio: bool, force_cpu: bool, camera_name:
                     continue
 
                 if not started:
-                    # Attempt auto-click every 5 seconds until the player starts
                     now = time.time()
                     if now - last_click_time >= 5.0:
                         last_click_time = now
@@ -359,13 +438,12 @@ def run_bridge(headless: bool, enable_audio: bool, force_cpu: bool, camera_name:
                         except Exception:
                             pass
 
-                    # Scan all frames for the active video/canvas
                     for active_page in context.pages:
                         if active_page.is_closed():
                             continue
                         for frame in active_page.frames:
                             try:
-                                status = frame.evaluate(CAPTURE_JS)
+                                status = frame.evaluate(CAPTURE_JS, enable_audio)
                                 if status.startswith("started:"):
                                     print(f"[BRIDGE ACTIVE] {status}")
                                     started = True
@@ -402,7 +480,8 @@ def run_bridge(headless: bool, enable_audio: bool, force_cpu: bool, camera_name:
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Blurams A22C Playwright -> FFmpeg -> MediaMTX RTSP Bridge")
     parser.add_argument("--headless", action="store_true", help="Run Chromium in headless mode (after logging in once)")
-    parser.add_argument("--audio", action="store_true", help="Include AAC audio in the RTSP stream")
+    parser.add_argument("--audio", action="store_true", help="Include AAC audio in the RTSP stream (best for tinyCam PRO, VLC, ffplay, HLS)")
+    parser.add_argument("--opus", action="store_true", help="Pass through Opus audio instead of AAC (use with --audio for WebRTC browser/:8889 sound)")
     parser.add_argument("--cpu", action="store_true", help="Force libx264 software encoding instead of Intel Quick Sync")
     parser.add_argument("--camera", default="A22C", help="Camera name to auto-click on the Blurams dashboard (default: A22C)")
     args = parser.parse_args()
@@ -410,6 +489,7 @@ if __name__ == "__main__":
     run_bridge(
         headless=args.headless,
         enable_audio=args.audio,
+        use_opus=args.opus,
         force_cpu=args.cpu,
         camera_name=args.camera,
     )
